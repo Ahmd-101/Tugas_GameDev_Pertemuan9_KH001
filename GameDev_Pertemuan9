@@ -1,0 +1,212 @@
+import random
+
+class Action:
+    def __init__(self, action):
+        self.action = action
+
+    def make_decision(self, state):
+        return self.action
+
+class Decision:
+    def __init__(self, condition, true_node, false_node):
+        self.condition = condition
+        self.true_node = true_node
+        self.false_node = false_node
+
+    def make_decision(self, state):
+        if self.condition(state):
+            return self.true_node.make_decision(state)
+        return self.false_node.make_decision(state)
+
+def build_decision_tree():
+    retreat = Action("RETREAT")
+    heal = Action("HEAL")
+    eat = Action("EAT_FOOD")
+    forage = Action("FORAGE_FOOD")
+    attack = Action("ATTACK")
+    reload_or_hide = Action("RELOAD_OR_HIDE")
+    gather = Action("GATHER_RESOURCES")
+
+    ammo_decision = Decision(lambda s: s["ammo"] > 0, attack, reload_or_hide)
+    enemy_decision = Decision(lambda s: s["enemy_distance"] < 15, ammo_decision, gather)
+    
+    food_stock_decision = Decision(lambda s: s["food"] > 0, eat, forage)
+    hunger_decision = Decision(lambda s: s["hunger"] >= 75, food_stock_decision, enemy_decision)
+    
+    medkit_decision = Decision(lambda s: s["medkit"] > 0 and s["enemy_distance"] >= 15, heal, retreat)
+    root = Decision(lambda s: s["hp"] < 30, medkit_decision, hunger_decision)
+    
+    return root
+
+class BTNode:
+    def tick(self, state):
+        raise NotImplementedError
+
+class Selector(BTNode):
+    def __init__(self, children):
+        self.children = children
+
+    def tick(self, state):
+        for child in self.children:
+            status = child.tick(state)
+            if status in ("SUCCESS", "RUNNING"):
+                return status
+        return "FAILURE"
+
+class Sequence(BTNode):
+    def __init__(self, children):
+        self.children = children
+
+    def tick(self, state):
+        for child in self.children:
+            status = child.tick(state)
+            if status in ("FAILURE", "RUNNING"):
+                return status
+        return "SUCCESS"
+
+class ConditionNode(BTNode):
+    def __init__(self, condition_fn):
+        self.condition_fn = condition_fn
+
+    def tick(self, state):
+        return "SUCCESS" if self.condition_fn(state) else "FAILURE"
+
+class ActionNode(BTNode):
+    def __init__(self, action_name, action_fn):
+        self.action_name = action_name
+        self.action_fn = action_fn
+
+    def tick(self, state):
+        status = self.action_fn(state)
+        state["bt_action"] = f"{self.action_name} [{status}]"
+        return status
+
+def build_behaviour_tree():
+    def shelter_task(s):
+        if s["weather"] == "STORM":
+            s["stamina"] = min(100, s["stamina"] + 15)
+            return "RUNNING"  # Tetap berlindung selama badai belum reda
+        return "SUCCESS"
+
+    shelter_seq = Sequence([
+        ConditionNode(lambda s: s["weather"] == "STORM"),
+        ActionNode("TAKE_COVER_FROM_STORM", shelter_task)
+    ])
+
+    eat_seq = Sequence([
+        ConditionNode(lambda s: s["hunger"] >= 60 and s["food"] > 0),
+        ActionNode("CONSUME_FOOD", lambda s: (s.update({"hunger": s["hunger"] - 40, "food": s["food"] - 1}) or "SUCCESS"))
+    ])
+
+    scavenge_seq = Sequence([
+        ConditionNode(lambda s: s["food"] == 0 or s["ammo"] <= 2),
+        ActionNode("SCAVENGE_SUPPLIES", lambda s: (s.update({"food": s["food"] + 1, "ammo": s["ammo"] + 3}) or "SUCCESS"))
+    ])
+
+    patrol_act = ActionNode("PATROL_AREA", lambda s: "SUCCESS")
+
+    return Selector([shelter_seq, eat_seq, scavenge_seq, patrol_act])
+
+def clamp(value):
+    return max(0.0, min(1.0, value))
+
+def low_health(hp):
+    return clamp((50 - hp) / 30)
+
+def medium_health(hp):
+    return max(0.0, 1 - abs(hp - 50) / 30)
+
+def high_health(hp):
+    return clamp((hp - 50) / 30)
+
+def enemy_near(distance):
+    return clamp((15 - distance) / 10)
+
+def fuzzy_decision(hp, distance):
+    low = low_health(hp)
+    medium = medium_health(hp)
+    high = high_health(hp)
+    near = enemy_near(distance)
+
+    scores = {
+        "RETREAT": min(low, near),
+        "DEFEND":  min(medium, near),
+        "ATTACK":  min(high, near)
+    }
+
+    if max(scores.values()) == 0:
+        return "PATROL", scores
+
+    priority = {
+        "RETREAT": 3,
+        "DEFEND":  2,
+        "ATTACK":  1
+    }
+
+    action = max(scores, key=lambda a: (scores[a], priority[a]))
+    return action, scores
+
+class MarkovSystem:
+    def __init__(self):
+        self.states = ["PATROL", "SCAVENGE", "REST", "DEFEND"]
+        self.state = "PATROL"
+        self.transitions = {
+            "CLEAR": {
+                "PATROL":   [0.50, 0.30, 0.10, 0.10],
+                "SCAVENGE": [0.30, 0.45, 0.15, 0.10],
+                "REST":     [0.45, 0.30, 0.15, 0.10],
+                "DEFEND":   [0.35, 0.15, 0.10, 0.40],
+            },
+            "STORM": {
+                "PATROL":   [0.10, 0.15, 0.55, 0.20],
+                "SCAVENGE": [0.10, 0.20, 0.50, 0.20],
+                "REST":     [0.05, 0.10, 0.70, 0.15],
+                "DEFEND":   [0.05, 0.10, 0.45, 0.40],
+            }
+        }
+
+    def next_state(self, weather):
+        matrix = self.transitions.get(weather, self.transitions["CLEAR"])
+        self.state = random.choices(
+            self.states,
+            weights=matrix[self.state],
+            k=1
+        )[0]
+        return self.state
+
+if __name__ == "__main__":
+    random.seed(42)
+
+    npc_state = {
+        "hp": 35,
+        "stamina": 60,
+        "hunger": 65,
+        "food": 1,
+        "medkit": 1,
+        "ammo": 5,
+        "enemy_distance": 8,
+        "weather": "CLEAR",
+        "bt_action": "-"
+    }
+
+    dt_root = build_decision_tree()
+    bt_root = build_behaviour_tree()
+    markov = MarkovSystem()
+
+    weathers = ["CLEAR", "CLEAR", "STORM", "STORM", "CLEAR"]
+
+    for step in range(1, 6):
+        npc_state["weather"] = weathers[step - 1]
+        npc_state["hunger"] = min(100, npc_state["hunger"] + 10)
+        npc_state["enemy_distance"] = random.randint(4, 20)
+
+        dt_act = dt_root.make_decision(npc_state)
+        bt_root.tick(npc_state)
+        fz_act, fz_scores = fuzzy_decision(npc_state["hp"], npc_state["enemy_distance"])
+        mk_state = markov.next_state(npc_state["weather"])
+
+        print(f"Step {step} | Cuaca: {npc_state['weather']} | HP: {npc_state['hp']} | Jarak Musuh: {npc_state['enemy_distance']}m | Lapar: {npc_state['hunger']}")
+        print(f"  1. Decision Tree  : {dt_act}")
+        print(f"  2. Behaviour Tree : {npc_state['bt_action']}")
+        print(f"  3. Fuzzy Logic    : {fz_act} (Scores: { {k: round(v, 2) for k, v in fz_scores.items()} })")
+        print(f"  4. Markov System  : {mk_state}\n")
